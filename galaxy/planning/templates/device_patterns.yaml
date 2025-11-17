@@ -1,0 +1,43 @@
+# Device Capability Patterns
+# Maps device capabilities to common action patterns
+
+device_patterns:
+  windows:
+    capabilities:
+      - desktop_automation
+      - office_applications
+      - excel
+      - word
+      - outlook
+      - email
+      - web_browsing
+    actions:
+      - execute-excel-operation
+      - execute-word-operation
+      - send-email
+      - browse-web
+  
+  linux:
+    capabilities:
+      - server_management
+      - log_analysis
+      - file_operations
+      - database_operations
+      - command_line
+    actions:
+      - analyze-logs
+      - query-database
+      - process-data
+      - extract-data
+  
+  mobile:
+    capabilities:
+      - mobile_apps
+      - messaging
+      - calendar
+      - location
+    actions:
+      - send-message
+      - schedule-event
+      - get-location
+

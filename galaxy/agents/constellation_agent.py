@@ -92,6 +92,10 @@ class ConstellationAgent(BasicAgent, IRequestProcessor, IResultProcessor):
 
         self.prompter = None  # Will be initialized when weaving_mode is known
 
+        # Planning integration
+        self._planning_strategy = None
+        self._planning_enabled = self._check_planning_enabled()
+
         # Initialize with start state
         from .constellation_agent_states import StartConstellationAgentState
 
@@ -116,6 +120,41 @@ class ConstellationAgent(BasicAgent, IRequestProcessor, IResultProcessor):
         """
         weaving_mode = context.get(ContextNames.WEAVING_MODE)
         self.prompter = self.get_prompter(weaving_mode)
+
+    def _check_planning_enabled(self) -> bool:
+        """
+        Check if planning is enabled in configuration.
+        
+        :return: True if planning is enabled
+        """
+        try:
+            from config.config_loader import get_galaxy_config
+            galaxy_config = get_galaxy_config()
+            planning_config = getattr(galaxy_config, "planning", None)
+            if planning_config:
+                return getattr(planning_config, "ENABLED", False)
+            return False
+        except Exception as e:
+            self.logger.warning(f"Could not check planning config: {e}")
+            return False
+    
+    def _get_planning_strategy(self):
+        """
+        Get or create planning strategy instance.
+        
+        :return: HybridPlanningStrategy instance
+        """
+        if self._planning_strategy is None:
+            from galaxy.agents.planning_strategy import HybridPlanningStrategy
+            # Get LLM client from agent if available
+            llm_client = getattr(self, 'llm', None)
+            self._planning_strategy = HybridPlanningStrategy(
+                llm_client=llm_client,
+                use_graph=True,
+                use_classical=True,
+                fallback_to_llm=True
+            )
+        return self._planning_strategy
 
     async def _ensure_context_provision(self, context: Context) -> None:
         """
@@ -316,11 +355,35 @@ class ConstellationAgent(BasicAgent, IRequestProcessor, IResultProcessor):
         :return: Tuple of (Generated constellation, processing timing info)
         :raises ConstellationError: If constellation generation fails
         """
-        # Initialize
+        import time
+        start_time = time.time()
+        
+        # Check if planning should be used
+        if self._planning_enabled:
+            try:
+                # Try planning-based approach first
+                constellation = await self._try_planning_approach(context)
+                if constellation:
+                    end_time = time.time()
+                    duration = end_time - start_time
+                    self._current_constellation = constellation
+                    self.status = ConstellationAgentStatus.CONTINUE.value
+                    
+                    # Validate
+                    await self._validate_and_update_constellation(constellation)
+                    
+                    return constellation, self._create_timing_info(
+                        start_time, end_time, duration
+                    )
+            except Exception as e:
+                self.logger.warning(f"Planning approach failed, falling back to LLM: {e}")
+                # Fall through to LLM-based approach
+        
+        # Initialize for LLM-based approach
         await self._initialize_prompter(context)
         await self._ensure_context_provision(context)
 
-        # Process
+        # Process with LLM
         start_time, end_time, duration = await self._create_and_process(context)
 
         # Update status and get constellation
@@ -335,6 +398,62 @@ class ConstellationAgent(BasicAgent, IRequestProcessor, IResultProcessor):
         return self._current_constellation, self._create_timing_info(
             start_time, end_time, duration
         )
+    
+    async def _try_planning_approach(self, context: Context) -> Optional[TaskConstellation]:
+        """
+        Try to generate constellation using planning approach.
+        
+        :param context: Processing context
+        :return: Generated constellation or None if planning fails
+        """
+        # Get request and devices from context
+        request = context.get(ContextNames.REQUEST) or context.get("request", "")
+        if not request:
+            return None
+        
+        # Get devices from orchestrator's device manager
+        devices = []
+        if self._orchestrator and hasattr(self._orchestrator, '_device_manager'):
+            device_manager = self._orchestrator._device_manager
+            if device_manager:
+                all_devices = device_manager.device_registry.get_all_devices()
+                devices = list(all_devices.values())
+        
+        if not devices:
+            self.logger.warning("No devices available for planning")
+            return None
+        
+        # Use planning strategy
+        planning_strategy = self._get_planning_strategy()
+        
+        # Create a context-like object for planning strategy
+        planning_context = type('PlanningContext', (), {
+            'get': lambda self, key, default=None: context.get(key, default) if hasattr(context, 'get') else getattr(context, key, default),
+            'set': lambda self, key, value: context.set(key, value) if hasattr(context, 'set') else setattr(context, key, value),
+            'request': request,
+            'devices': devices,
+            'device_info_list': [self._device_to_dict(d) for d in devices]
+        })()
+        
+        # Generate constellation using planning
+        constellation = await planning_strategy.process_creation(planning_context)
+        
+        if constellation:
+            # Store in context
+            context.set(ContextNames.CONSTELLATION, constellation)
+            self.logger.info(f"Generated constellation using planning: {len(constellation.tasks)} tasks")
+        
+        return constellation
+    
+    def _device_to_dict(self, device: AgentProfile) -> Dict[str, Any]:
+        """Convert AgentProfile to dictionary for planning"""
+        return {
+            "device_id": device.device_id,
+            "os": device.os,
+            "capabilities": device.capabilities,
+            "metadata": device.metadata,
+            "status": device.status.value if hasattr(device.status, 'value') else str(device.status)
+        }
 
     # IResultProcessor implementation
     async def process_editing(

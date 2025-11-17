@@ -1,0 +1,55 @@
+# Planning Configuration for UFO³ Galaxy
+# Classical Planning Integration Settings
+
+PLANNING:
+  # Enable/disable planning module
+  ENABLED: true
+  
+  # Planning mode: "hybrid", "classical_only", "llm_only", "graph_only"
+  MODE: "hybrid"
+  
+  # Use graph-based pathfinding (Agent+P-style)
+  USE_GRAPH: true
+  
+  # Use classical planning for detailed sequences
+  USE_CLASSICAL: true
+  
+  # Fallback to pure LLM if planning fails
+  FALLBACK_TO_LLM: true
+  
+  # Planner library: "unified-planning" or "pyhop"
+  PLANNER: "unified-planning"
+  
+  # Planning timeout in seconds
+  TIMEOUT: 30.0
+  
+  # Domain generation settings
+  DOMAIN_GENERATION:
+    # Use LLM for domain generation (NL2Plan-style)
+    USE_LLM: true
+    
+    # Use template-based generation as fallback
+    USE_TEMPLATES: true
+    
+    # Cache learned domains
+    CACHE_DOMAINS: true
+  
+  # Domain learning settings (PSALM-style)
+  DOMAIN_LEARNING:
+    # Enable learning from execution feedback
+    ENABLED: true
+    
+    # Minimum executions before updating model
+    MIN_EXECUTIONS: 3
+    
+    # Cache directory for learned models
+    CACHE_DIR: "galaxy/planning/cache/learned_domains"
+  
+  # Graph planning settings (Agent+P-style)
+  GRAPH_PLANNING:
+    # Algorithm for pathfinding: "dijkstra", "astar", "bfs"
+    PATHFINDING_ALGORITHM: "dijkstra"
+    
+    # Cost function for edges
+    DEFAULT_EDGE_COST: 1.0
+

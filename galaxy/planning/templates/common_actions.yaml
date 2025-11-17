@@ -1,0 +1,58 @@
+# Common Action Templates for Planning Domain Generation
+# These templates define reusable action patterns that can be adapted
+# to specific device capabilities and contexts.
+
+extract_data:
+  name: extract-data
+  parameters: "?d - device ?data - data ?source - source"
+  preconditions: "(device-available ?d) (source-available ?source)"
+  effects: "(data-available ?data) (not (device-available ?d)) (device-busy ?d)"
+
+process_data:
+  name: process-data
+  parameters: "?d - device ?data - data"
+  preconditions: "(device-available ?d) (data-available ?data)"
+  effects: "(data-processed ?data) (not (device-available ?d)) (device-busy ?d)"
+
+send_result:
+  name: send-result
+  parameters: "?d - device ?data - data ?target - device"
+  preconditions: "(device-available ?d) (data-processed ?data) (device-available ?target)"
+  effects: "(data-available ?data) (not (device-busy ?d)) (device-available ?d)"
+
+excel:
+  name: execute-excel-operation
+  parameters: "?d - device ?file - file ?operation - operation"
+  preconditions: "(device-available ?d) (capability-available ?d excel) (file-exists ?file)"
+  effects: "(operation-completed ?operation) (not (device-available ?d)) (device-busy ?d)"
+
+word:
+  name: execute-word-operation
+  parameters: "?d - device ?file - file ?operation - operation"
+  preconditions: "(device-available ?d) (capability-available ?d word) (file-exists ?file)"
+  effects: "(operation-completed ?operation) (not (device-available ?d)) (device-busy ?d)"
+
+email:
+  name: send-email
+  parameters: "?d - device ?recipient - recipient ?content - content"
+  preconditions: "(device-available ?d) (capability-available ?d email)"
+  effects: "(email-sent ?recipient) (not (device-available ?d)) (device-busy ?d)"
+
+web:
+  name: browse-web
+  parameters: "?d - device ?url - url"
+  preconditions: "(device-available ?d) (capability-available ?d web)"
+  effects: "(page-loaded ?url) (not (device-available ?d)) (device-busy ?d)"
+
+database:
+  name: query-database
+  parameters: "?d - device ?query - query ?db - database"
+  preconditions: "(device-available ?d) (capability-available ?d database) (database-available ?db)"
+  effects: "(query-result-available ?query) (not (device-available ?d)) (device-busy ?d)"
+
+log:
+  name: analyze-logs
+  parameters: "?d - device ?logfile - file"
+  preconditions: "(device-available ?d) (capability-available ?d log_analysis) (file-exists ?logfile)"
+  effects: "(log-analysis-complete ?logfile) (not (device-available ?d)) (device-busy ?d)"
+
