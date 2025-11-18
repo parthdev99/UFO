@@ -7,7 +7,15 @@ for detailed action sequences.
 """
 
 import logging
-from typing import Dict, List, Optional, Any, Tuple
+from typing import Dict, List, Optional, Any, Tuple, Callable
+import math
+
+try:
+    import networkx as nx
+    HAS_NETWORKX = True
+except ImportError:
+    nx = None
+    HAS_NETWORKX = False
 
 from galaxy.client.components.types import AgentProfile
 from galaxy.planning.state_graph import MultiDeviceStateGraph
@@ -65,7 +73,7 @@ class GraphPlanner:
         
         # Step 1: Graph-based high-level planning
         if use_graph:
-            graph_plan = await self._plan_with_graph(problem, devices)
+            graph_plan = await self._plan_with_graph(problem, devices, algorithm="astar")
         
         # Step 2: Classical planning for detailed actions
         if use_classical:
@@ -84,13 +92,15 @@ class GraphPlanner:
     async def _plan_with_graph(
         self,
         problem: PlanningProblem,
-        devices: List[AgentProfile]
+        devices: List[AgentProfile],
+        algorithm: str = "astar"
     ) -> Optional[Plan]:
         """
-        Generate high-level plan using state graph pathfinding.
+        Generate high-level plan using state graph pathfinding with advanced algorithms.
         
         :param problem: Planning problem
         :param devices: Available device profiles
+        :param algorithm: Pathfinding algorithm ("astar", "dijkstra", "bfs")
         :return: Graph-based plan
         """
         try:
@@ -98,39 +108,351 @@ class GraphPlanner:
             state_graph = MultiDeviceStateGraph()
             state_graph.build_from_devices(devices)
             
-            # Find path from initial state to goal
-            # For now, use a simplified approach
-            # In production, would identify start/goal nodes from problem
+            # Identify start and goal nodes from problem
+            start_nodes = self._identify_start_nodes(state_graph, problem, devices)
+            goal_nodes = self._identify_goal_nodes(state_graph, problem, devices)
             
-            # Get ready tasks
-            ready_tasks = state_graph.get_ready_tasks()
+            if not start_nodes or not goal_nodes:
+                # Fallback to ready tasks approach
+                ready_tasks = state_graph.get_ready_tasks()
+                if not ready_tasks:
+                    return None
+                
+                actions = []
+                for task_node in ready_tasks:
+                    node = state_graph.nodes[task_node]
+                    if node.task_id:
+                        actions.append({
+                            "action": "execute-task",
+                            "parameters": {
+                                "task": node.task_id,
+                                "device": node.device_id or devices[0].device_id if devices else None
+                            },
+                            "source": "graph"
+                        })
+                
+                return Plan(
+                    actions=actions,
+                    cost=len(actions),
+                    metadata={"method": "graph", "graph_nodes": len(state_graph.nodes)}
+                )
             
-            if not ready_tasks:
+            # Find optimal path using selected algorithm
+            best_path = None
+            best_cost = float('inf')
+            
+            for start_node in start_nodes:
+                for goal_node in goal_nodes:
+                    if algorithm == "astar":
+                        path = self._find_path_astar(
+                            state_graph,
+                            start_node,
+                            goal_node,
+                            problem
+                        )
+                    elif algorithm == "dijkstra":
+                        path = self._find_path_dijkstra(
+                            state_graph,
+                            start_node,
+                            goal_node
+                        )
+                    else:
+                        path = state_graph.find_path(start_node, goal_node, algorithm="bfs")
+                    
+                    if path:
+                        # Calculate path cost
+                        path_cost = self._calculate_path_cost(state_graph, path)
+                        if path_cost < best_cost:
+                            best_cost = path_cost
+                            best_path = path
+            
+            if not best_path:
                 return None
             
-            # Build plan from graph path
-            actions = []
-            for task_node in ready_tasks:
-                node = state_graph.nodes[task_node]
-                if node.task_id:
-                    actions.append({
-                        "action": "execute-task",
-                        "parameters": {
-                            "task": node.task_id,
-                            "device": node.device_id or devices[0].device_id if devices else None
-                        },
-                        "source": "graph"
-                    })
+            # Convert path to plan actions
+            actions = self._path_to_actions(state_graph, best_path, devices)
             
             return Plan(
                 actions=actions,
-                cost=len(actions),
-                metadata={"method": "graph", "graph_nodes": len(state_graph.nodes)}
+                cost=best_cost,
+                metadata={
+                    "method": f"graph_{algorithm}",
+                    "graph_nodes": len(state_graph.nodes),
+                    "path_length": len(best_path),
+                    "algorithm": algorithm
+                }
             )
             
         except Exception as e:
             self.logger.error(f"Graph planning failed: {e}", exc_info=True)
             return None
+    
+    def _find_path_astar(
+        self,
+        state_graph: MultiDeviceStateGraph,
+        start_node: str,
+        goal_node: str,
+        problem: PlanningProblem
+    ) -> Optional[List[str]]:
+        """
+        Find path using A* algorithm with goal similarity heuristic.
+        
+        :param state_graph: State graph
+        :param start_node: Start node ID
+        :param goal_node: Goal node ID
+        :param problem: Planning problem for heuristic calculation
+        :return: Path as list of node IDs
+        """
+        if not HAS_NETWORKX:
+            return state_graph.find_path(start_node, goal_node, algorithm="bfs")
+        
+        def heuristic(u: str, v: str) -> float:
+            """Goal similarity heuristic for A*"""
+            if u not in state_graph.nodes or v not in state_graph.nodes:
+                return 1.0
+            
+            u_node = state_graph.nodes[u]
+            v_node = state_graph.nodes[v]
+            
+            # Base distance
+            base_distance = 1.0
+            
+            # Goal similarity: check if node states match goal requirements
+            goal_similarity = self._calculate_goal_similarity(u_node, v_node, problem)
+            
+            # Combine base distance with goal similarity
+            # Lower similarity = higher heuristic (further from goal)
+            return base_distance * (1.0 - goal_similarity)
+        
+        try:
+            path = nx.astar_path(
+                state_graph.graph,
+                start_node,
+                goal_node,
+                heuristic=heuristic,
+                weight="weight"  # Use weight (probability-adjusted cost)
+            )
+            return path
+        except nx.NetworkXNoPath:
+            return None
+    
+    def _find_path_dijkstra(
+        self,
+        state_graph: MultiDeviceStateGraph,
+        start_node: str,
+        goal_node: str
+    ) -> Optional[List[str]]:
+        """
+        Find path using Dijkstra's algorithm (shortest path with known costs).
+        
+        :param state_graph: State graph
+        :param start_node: Start node ID
+        :param goal_node: Goal node ID
+        :return: Path as list of node IDs
+        """
+        if not HAS_NETWORKX:
+            return state_graph.find_path(start_node, goal_node, algorithm="bfs")
+        
+        try:
+            path = nx.shortest_path(
+                state_graph.graph,
+                start_node,
+                goal_node,
+                weight="weight"  # Use weight for probability-adjusted costs
+            )
+            return path
+        except nx.NetworkXNoPath:
+            return None
+    
+    def _calculate_goal_similarity(
+        self,
+        node: Any,
+        goal_node: Any,
+        problem: PlanningProblem
+    ) -> float:
+        """
+        Calculate similarity between node state and goal requirements.
+        
+        :param node: Current node
+        :param goal_node: Goal node
+        :param problem: Planning problem
+        :return: Similarity score between 0.0 and 1.0
+        """
+        similarity = 0.0
+        
+        # Check device/capability matches
+        goal_capabilities = problem.goal.get("required_capabilities", [])
+        goal_devices = problem.goal.get("devices_needed", [])
+        
+        node_capabilities = node.metadata.get("capabilities", [])
+        node_device = node.device_id
+        
+        # Capability similarity
+        if goal_capabilities and node_capabilities:
+            matching_caps = set(goal_capabilities) & set(node_capabilities)
+            similarity += 0.5 * (len(matching_caps) / max(len(goal_capabilities), 1))
+        
+        # Device similarity
+        if goal_devices and node_device:
+            if node_device in goal_devices:
+                similarity += 0.5
+        
+        # State similarity (if states match)
+        if node.state and goal_node.state:
+            if node.state == goal_node.state:
+                similarity += 0.3
+        
+        return min(similarity, 1.0)
+    
+    def _calculate_path_cost(
+        self,
+        state_graph: MultiDeviceStateGraph,
+        path: List[str]
+    ) -> float:
+        """
+        Calculate total cost of a path.
+        
+        :param state_graph: State graph
+        :param path: List of node IDs
+        :return: Total path cost
+        """
+        total_cost = 0.0
+        
+        for i in range(len(path) - 1):
+            from_node = path[i]
+            to_node = path[i + 1]
+            
+            edge_key = (from_node, to_node)
+            if edge_key in state_graph.edges:
+                edge = state_graph.edges[edge_key]
+                total_cost += edge.cost
+        
+        return total_cost
+    
+    def _path_to_actions(
+        self,
+        state_graph: MultiDeviceStateGraph,
+        path: List[str],
+        devices: List[AgentProfile]
+    ) -> List[Dict[str, Any]]:
+        """
+        Convert graph path to plan actions.
+        
+        :param state_graph: State graph
+        :param path: List of node IDs
+        :param devices: Available devices
+        :return: List of action dictionaries
+        """
+        actions = []
+        
+        for i in range(len(path) - 1):
+            from_node_id = path[i]
+            to_node_id = path[i + 1]
+            
+            from_node = state_graph.nodes[from_node_id]
+            to_node = state_graph.nodes[to_node_id]
+            
+            edge_key = (from_node_id, to_node_id)
+            if edge_key in state_graph.edges:
+                edge = state_graph.edges[edge_key]
+                
+                action = {
+                    "action": edge.action,
+                    "parameters": {
+                        "from": from_node_id,
+                        "to": to_node_id,
+                        "device": from_node.device_id or to_node.device_id or (devices[0].device_id if devices else None)
+                    },
+                    "source": "graph",
+                    "cost": edge.cost,
+                    "probability": edge.probability
+                }
+                
+                # Add task-specific parameters if applicable
+                if from_node.task_id:
+                    action["parameters"]["task"] = from_node.task_id
+                
+                actions.append(action)
+        
+        return actions
+    
+    def _identify_start_nodes(
+        self,
+        state_graph: MultiDeviceStateGraph,
+        problem: PlanningProblem,
+        devices: List[AgentProfile]
+    ) -> List[str]:
+        """
+        Identify starting nodes from problem initial state.
+        
+        :param state_graph: State graph
+        :param problem: Planning problem
+        :param devices: Available devices
+        :return: List of start node IDs
+        """
+        start_nodes = []
+        initial_state = problem.initial_state
+        
+        # Find nodes matching initial state
+        available_devices = initial_state.get("devices_available", [])
+        
+        for device_id in available_devices:
+            # Look for IDLE device states
+            node_id = f"device_{device_id}_idle"
+            if node_id in state_graph.nodes:
+                start_nodes.append(node_id)
+        
+        # If no specific start nodes found, use first available device
+        if not start_nodes and devices:
+            device_id = devices[0].device_id
+            node_id = f"device_{device_id}_idle"
+            if node_id in state_graph.nodes:
+                start_nodes.append(node_id)
+        
+        return start_nodes
+    
+    def _identify_goal_nodes(
+        self,
+        state_graph: MultiDeviceStateGraph,
+        problem: PlanningProblem,
+        devices: List[AgentProfile]
+    ) -> List[str]:
+        """
+        Identify goal nodes from problem goal state.
+        
+        :param state_graph: State graph
+        :param problem: Planning problem
+        :param devices: Available devices
+        :return: List of goal node IDs
+        """
+        goal_nodes = []
+        goal = problem.goal
+        
+        # Find nodes matching goal requirements
+        required_devices = goal.get("devices_needed", [])
+        required_capabilities = goal.get("required_capabilities", [])
+        
+        # Look for device states with required capabilities
+        for node_id, node in state_graph.nodes.items():
+            if node.node_type.value == "device_state":
+                node_capabilities = node.metadata.get("capabilities", [])
+                
+                # Check if device matches requirements
+                device_match = not required_devices or node.device_id in required_devices
+                capability_match = not required_capabilities or any(
+                    cap in node_capabilities for cap in required_capabilities
+                )
+                
+                if device_match and capability_match:
+                    goal_nodes.append(node_id)
+        
+        # If no specific goal nodes found, use task completion states
+        if not goal_nodes:
+            for node_id, node in state_graph.nodes.items():
+                if node.node_type.value == "task_state" and node.state == "completed":
+                    goal_nodes.append(node_id)
+        
+        return goal_nodes
     
     async def _plan_with_classical(
         self,

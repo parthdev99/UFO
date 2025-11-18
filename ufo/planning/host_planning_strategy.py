@@ -13,6 +13,7 @@ from galaxy.planning.graph_planner import GraphPlanner
 from galaxy.planning.domain_generator import DomainGenerator
 from galaxy.planning.translator import PlanTranslator
 from galaxy.planning.problem import PlanningProblem
+from galaxy.planning.memory_retrieval import MemoryRetrieval
 from ufo.planning.application_problem import ApplicationPlanningProblem
 from ufo.planning.application_graph import ApplicationStateGraph
 
@@ -38,6 +39,7 @@ class HostPlanningStrategy:
         self.llm_client = llm_client
         self.domain_generator = DomainGenerator(llm_client=llm_client)
         self.graph_planner = GraphPlanner()
+        self.memory_retrieval = MemoryRetrieval(llm_client=llm_client)
         self.logger = logging.getLogger(__name__)
     
     async def generate_plan(
@@ -45,24 +47,47 @@ class HostPlanningStrategy:
         user_request: str,
         available_applications: List[Dict[str, Any]],
         current_plan: Optional[List[str]] = None,
-        previous_subtasks: Optional[List[str]] = None
+        previous_subtasks: Optional[List[str]] = None,
+        memory_items: Optional[List[Any]] = None,
+        blackboard: Optional[Any] = None
     ) -> Dict[str, Any]:
         """
-        Generate plan for HostAgent using classical planning.
+        Generate plan for HostAgent using classical planning with memory retrieval.
         
         :param user_request: User's natural language request
         :param available_applications: List of available applications with capabilities
         :param current_plan: Current plan (if any)
         :param previous_subtasks: Previously completed subtasks
+        :param memory_items: Memory items for context (UFO²)
+        :param blackboard: Blackboard for shared context (UFO²)
         :return: Dictionary with 'plan' (List[str]) and 'subtask' (str)
         """
         try:
+            # Step 0: Retrieve relevant past observations (PAL-UI style)
+            current_state = {
+                "applications": [app.get("name") for app in available_applications],
+                "capabilities": list(set(
+                    cap for app in available_applications for cap in app.get("capabilities", [])
+                ))
+            }
+            
+            retrieved_observations = await self.memory_retrieval.retrieve_relevant_observations(
+                current_task=user_request,
+                current_state=current_state,
+                max_observations=5
+            )
+            
             # Step 1: Create application-specific planning problem
             problem = ApplicationPlanningProblem.from_request(
                 user_request,
                 available_applications,
                 previous_subtasks
             )
+            
+            # Add retrieved observations to problem metadata
+            if retrieved_observations:
+                problem.metadata["retrieved_observations"] = retrieved_observations
+                self.logger.info(f"Retrieved {len(retrieved_observations)} relevant observations for planning")
             
             # Step 2: Generate plan using graph + classical planning
             # Convert applications to AgentProfile-like structure for compatibility

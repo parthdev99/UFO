@@ -1,17 +1,29 @@
 """
-Domain Learner (PSALM-style)
+Domain Learner (PSALM + Orcust-style)
 
 Learns action preconditions and effects from execution feedback.
-Refines domain models iteratively based on observed outcomes.
+Enhanced with:
+- Principle-constrained reward modeling (Orcust)
+- Online trajectory construction
+- Interpretable reward signals
 """
 
 import logging
 import json
-from typing import Dict, List, Optional, Any, Set
+from typing import Dict, List, Optional, Any, Set, Tuple
 from pathlib import Path
 from datetime import datetime
+from enum import Enum
 
 logger = logging.getLogger(__name__)
+
+
+class RewardPrinciple(Enum):
+    """Interpretable reward principles"""
+    TASK_COMPLETION = "task_completion"
+    EFFICIENCY = "efficiency"
+    ACCURACY = "accuracy"
+    RELIABILITY = "reliability"
 
 
 class DomainLearner:
@@ -40,6 +52,14 @@ class DomainLearner:
         
         # Execution traces
         self.execution_traces: List[Dict[str, Any]] = []
+        
+        # Online trajectory construction
+        self.trajectories: List[Dict[str, Any]] = []
+        self.trajectory_cache_dir = self.cache_dir / "trajectories"
+        self.trajectory_cache_dir.mkdir(parents=True, exist_ok=True)
+        
+        # Reward modeling
+        self.reward_models: Dict[str, Dict[str, float]] = {}  # action -> principle -> reward
         
         # Load cached models
         self._load_cached_models()
@@ -96,18 +116,88 @@ class DomainLearner:
         
         self.execution_traces.append(trace)
         
-        # Update action model
-        self._update_action_model(trace)
+        # Calculate principle-constrained rewards
+        rewards = self._calculate_rewards(trace)
+        trace["rewards"] = rewards
+        
+        # Update action model with reward feedback
+        self._update_action_model(trace, rewards)
+        
+        # Add to online trajectory construction
+        self._add_to_trajectory(trace)
         
         # Save periodically
         if len(self.execution_traces) % 10 == 0:
             self._save_cached_models()
+            self._save_trajectories()
     
-    def _update_action_model(self, trace: Dict[str, Any]) -> None:
+    def _calculate_rewards(self, trace: Dict[str, Any]) -> Dict[str, float]:
         """
-        Update action model based on execution trace.
+        Calculate principle-constrained rewards (Orcust approach).
         
         :param trace: Execution trace
+        :return: Dictionary of principle -> reward value
+        """
+        rewards = {}
+        
+        # Task completion reward
+        rewards[RewardPrinciple.TASK_COMPLETION.value] = 1.0 if trace["success"] else 0.0
+        
+        # Efficiency reward (inverse of execution time, simplified)
+        # In practice, would measure actual execution time
+        execution_time = trace.get("execution_time", 1.0)
+        rewards[RewardPrinciple.EFFICIENCY.value] = 1.0 / max(execution_time, 0.1)
+        
+        # Accuracy reward (based on state change correctness)
+        state_change_correctness = self._assess_state_change_correctness(
+            trace["pre_state"],
+            trace["post_state"],
+            trace["success"]
+        )
+        rewards[RewardPrinciple.ACCURACY.value] = state_change_correctness
+        
+        # Reliability reward (consistency across executions)
+        action = trace["action"]
+        if action in self.action_models:
+            model = self.action_models[action]
+            total = model["success_count"] + model["failure_count"]
+            if total > 0:
+                reliability = model["success_count"] / total
+            else:
+                reliability = 0.5  # Default for new actions
+        else:
+            reliability = 0.5
+        rewards[RewardPrinciple.RELIABILITY.value] = reliability
+        
+        return rewards
+    
+    def _assess_state_change_correctness(
+        self,
+        pre_state: Dict[str, Any],
+        post_state: Dict[str, Any],
+        success: bool
+    ) -> float:
+        """Assess correctness of state changes"""
+        if not success:
+            return 0.0
+        
+        # Check if state changes are meaningful
+        changes = sum(1 for key in post_state if pre_state.get(key) != post_state.get(key))
+        if changes > 0:
+            return 1.0
+        else:
+            return 0.5  # No state change but succeeded (might be read-only action)
+    
+    def _update_action_model(
+        self,
+        trace: Dict[str, Any],
+        rewards: Dict[str, float]
+    ) -> None:
+        """
+        Update action model based on execution trace and rewards.
+        
+        :param trace: Execution trace
+        :param rewards: Principle-constrained rewards
         """
         action = trace["action"]
         
@@ -117,10 +207,25 @@ class DomainLearner:
                 "effects": set(),
                 "success_count": 0,
                 "failure_count": 0,
-                "examples": []
+                "examples": [],
+                "reward_history": []
             }
         
         model = self.action_models[action]
+        
+        # Update reward models
+        if action not in self.reward_models:
+            self.reward_models[action] = {}
+        
+        for principle, reward_value in rewards.items():
+            if principle not in self.reward_models[action]:
+                self.reward_models[action][principle] = []
+            
+            self.reward_models[action][principle].append(reward_value)
+            
+            # Keep only recent rewards (last 100)
+            if len(self.reward_models[action][principle]) > 100:
+                self.reward_models[action][principle] = self.reward_models[action][principle][-100:]
         
         if trace["success"]:
             model["success_count"] += 1
@@ -132,20 +237,28 @@ class DomainLearner:
             model["failure_count"] += 1
             
             # Learn preconditions from failures
-            # If action failed, preconditions might be missing
             preconditions = self._infer_preconditions(trace["pre_state"], trace["error"])
             model["preconditions"].update(preconditions)
         
-        # Store example (limit to recent examples)
+        # Store example with rewards
         model["examples"].append({
             "parameters": trace["parameters"],
             "success": trace["success"],
+            "rewards": rewards,
+            "timestamp": trace["timestamp"]
+        })
+        
+        # Store reward history
+        model["reward_history"].append({
+            "rewards": rewards,
             "timestamp": trace["timestamp"]
         })
         
         # Keep only recent examples
         if len(model["examples"]) > 100:
             model["examples"] = model["examples"][-100:]
+        if len(model["reward_history"]) > 100:
+            model["reward_history"] = model["reward_history"][-100:]
     
     def _extract_effects(
         self,
@@ -204,6 +317,109 @@ class DomainLearner:
         
         return preconditions
     
+    def _add_to_trajectory(self, trace: Dict[str, Any]) -> None:
+        """
+        Add trace to online trajectory construction.
+        
+        Groups traces into structured GUI interaction trajectories.
+        """
+        # Find or create current trajectory
+        if not self.trajectories or self.trajectories[-1].get("completed", False):
+            # Start new trajectory
+            self.trajectories.append({
+                "trajectory_id": f"traj_{len(self.trajectories)}",
+                "start_time": trace["timestamp"],
+                "actions": [],
+                "completed": False
+            })
+        
+        current_trajectory = self.trajectories[-1]
+        current_trajectory["actions"].append(trace)
+        
+        # Mark trajectory as completed if task succeeded
+        if trace.get("success") and len(current_trajectory["actions"]) > 1:
+            current_trajectory["completed"] = True
+            current_trajectory["end_time"] = trace["timestamp"]
+            current_trajectory["total_reward"] = sum(
+                sum(r.values()) for r in [a.get("rewards", {}) for a in current_trajectory["actions"]]
+            )
+    
+    def _save_trajectories(self) -> None:
+        """Save trajectories to cache"""
+        try:
+            # Save recent trajectories
+            recent_trajectories = self.trajectories[-50:]  # Last 50 trajectories
+            
+            for trajectory in recent_trajectories:
+                traj_file = self.trajectory_cache_dir / f"{trajectory['trajectory_id']}.json"
+                with open(traj_file, 'w') as f:
+                    json.dump(trajectory, f, indent=2, default=str)
+            
+            self.logger.info(f"Saved {len(recent_trajectories)} trajectories")
+        except Exception as e:
+            self.logger.warning(f"Could not save trajectories: {e}")
+    
+    def get_trajectories(
+        self,
+        action: Optional[str] = None,
+        min_reward: float = 0.0,
+        limit: Optional[int] = None
+    ) -> List[Dict[str, Any]]:
+        """
+        Get structured trajectories.
+        
+        :param action: Filter by action name
+        :param min_reward: Minimum total reward
+        :param limit: Maximum number of trajectories
+        :return: List of trajectories
+        """
+        filtered = self.trajectories
+        
+        if action:
+            filtered = [
+                t for t in filtered
+                if any(a.get("action") == action for a in t.get("actions", []))
+            ]
+        
+        if min_reward > 0:
+            filtered = [
+                t for t in filtered
+                if t.get("total_reward", 0.0) >= min_reward
+            ]
+        
+        # Sort by reward (descending)
+        filtered.sort(key=lambda t: t.get("total_reward", 0.0), reverse=True)
+        
+        if limit:
+            filtered = filtered[:limit]
+        
+        return filtered
+    
+    def get_average_reward(
+        self,
+        action: str,
+        principle: Optional[RewardPrinciple] = None
+    ) -> float:
+        """
+        Get average reward for an action.
+        
+        :param action: Action name
+        :param principle: Reward principle (None for overall average)
+        :return: Average reward value
+        """
+        if action not in self.reward_models:
+            return 0.0
+        
+        if principle:
+            rewards = self.reward_models[action].get(principle.value, [])
+            return sum(rewards) / len(rewards) if rewards else 0.0
+        else:
+            # Overall average across all principles
+            all_rewards = []
+            for principle_rewards in self.reward_models[action].values():
+                all_rewards.extend(principle_rewards)
+            return sum(all_rewards) / len(all_rewards) if all_rewards else 0.0
+    
     def get_action_model(self, action: str) -> Optional[Dict[str, Any]]:
         """
         Get learned model for an action.
@@ -255,10 +471,20 @@ class DomainLearner:
             if total > 0:
                 success_rate[action] = model["success_count"] / total
         
+        # Calculate average rewards
+        avg_rewards = {}
+        for action in self.action_models.keys():
+            avg_rewards[action] = {
+                principle.value: self.get_average_reward(action, principle)
+                for principle in RewardPrinciple
+            }
+        
         return {
             "total_traces": total_traces,
             "learned_actions": total_actions,
             "success_rates": success_rate,
-            "cached_models": len(self.action_models)
+            "cached_models": len(self.action_models),
+            "trajectories": len(self.trajectories),
+            "average_rewards": avg_rewards
         }
 

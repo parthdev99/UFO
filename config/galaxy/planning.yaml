@@ -48,8 +48,58 @@ PLANNING:
   # Graph planning settings (Agent+P-style)
   GRAPH_PLANNING:
     # Algorithm for pathfinding: "dijkstra", "astar", "bfs"
-    PATHFINDING_ALGORITHM: "dijkstra"
+    PATHFINDING_ALGORITHM: "astar"
     
     # Cost function for edges
     DEFAULT_EDGE_COST: 1.0
+  
+  # Skill-based planning (HMS approach)
+  SKILLS:
+    # Enable skill-augmented planning
+    ENABLED: true
+    USE_SKILLS: true
+    
+    # Minimum skill success rate to consider
+    MIN_SUCCESS_RATE: 0.7
+    
+    # Skill library cache directory
+    CACHE_DIR: "galaxy/planning/skills/cache"
+  
+  # Task mining (Log2Plan approach)
+  TASK_MINING:
+    # Enable task mining and two-level planning
+    ENABLED: true
+    USE_TASK_MINING: true
+    
+    # Minimum occurrences to consider a pattern
+    MIN_OCCURRENCES: 2
+    
+    # Task dictionary cache directory
+    CACHE_DIR: "galaxy/planning/cache/task_dictionary"
+  
+  # Memory retrieval (PAL-UI style)
+  MEMORY_RETRIEVAL:
+    # Enable active memory retrieval
+    ENABLED: true
+    
+    # Maximum observations to retrieve
+    MAX_OBSERVATIONS: 5
+    
+    # Memory summary cache directory
+    CACHE_DIR: "galaxy/planning/cache/memory_summaries"
+  
+  # Enhanced domain learning (Orcust-style)
+  DOMAIN_LEARNING:
+    # Enable principle-constrained reward modeling
+    USE_REWARD_MODELING: true
+    
+    # Enable online trajectory construction
+    USE_TRAJECTORY_CONSTRUCTION: true
+    
+    # Reward principles to track
+    REWARD_PRINCIPLES:
+      - "task_completion"
+      - "efficiency"
+      - "accuracy"
+      - "reliability"
 

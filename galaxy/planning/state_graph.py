@@ -29,6 +29,8 @@ class NodeType(Enum):
     DEVICE_STATE = "device_state"
     TASK_STATE = "task_state"
     DATA_STATE = "data_state"
+    UI_ELEMENT = "ui_element"  # UI elements like buttons, forms, dialogs
+    SCREEN_STATE = "screen_state"  # Application screens/states
 
 
 @dataclass
@@ -51,6 +53,8 @@ class StateEdge:
     action: str
     precondition: Optional[str] = None
     cost: float = 1.0
+    probability: float = 1.0  # Transition probability based on execution history
+    weight: float = 1.0  # Edge weight for pathfinding (inverse of probability * cost)
     metadata: Dict[str, Any] = field(default_factory=dict)
 
 
@@ -74,6 +78,7 @@ class MultiDeviceStateGraph:
         self.graph = nx.DiGraph()
         self.nodes: Dict[str, StateNode] = {}
         self.edges: Dict[Tuple[str, str], StateEdge] = {}
+        self.transition_history: Dict[Tuple[str, str], List[bool]] = {}  # Track transition success/failure
         self.logger = logging.getLogger(__name__)
     
     def add_device_state(
@@ -140,6 +145,77 @@ class MultiDeviceStateGraph:
         self.graph.add_node(node_id, **node.metadata)
         return node_id
     
+    def add_ui_element(
+        self,
+        element_id: str,
+        element_type: str,
+        element_name: str,
+        screen_id: Optional[str] = None,
+        metadata: Optional[Dict[str, Any]] = None
+    ) -> str:
+        """
+        Add a UI element node to the graph (for UFO² application-specific planning).
+        
+        :param element_id: Unique identifier for the UI element
+        :param element_type: Type of element (button, form, dialog, etc.)
+        :param element_name: Name/label of the element
+        :param screen_id: Optional screen/state this element belongs to
+        :param metadata: Additional metadata (visibility, accessibility, etc.)
+        :return: Node ID
+        """
+        node_id = f"ui_{element_id}"
+        node = StateNode(
+            node_id=node_id,
+            node_type=NodeType.UI_ELEMENT,
+            label=f"{element_type}:{element_name}",
+            device_id=screen_id,  # Reuse device_id field for screen_id
+            state=element_type,
+            metadata={
+                "element_type": element_type,
+                "element_name": element_name,
+                "screen_id": screen_id,
+                **(metadata or {})
+            }
+        )
+        
+        self.nodes[node_id] = node
+        self.graph.add_node(node_id, **node.metadata)
+        return node_id
+    
+    def add_screen_state(
+        self,
+        screen_id: str,
+        screen_name: str,
+        application: Optional[str] = None,
+        metadata: Optional[Dict[str, Any]] = None
+    ) -> str:
+        """
+        Add a screen/application state node to the graph.
+        
+        :param screen_id: Unique identifier for the screen
+        :param screen_name: Name/description of the screen
+        :param application: Application this screen belongs to
+        :param metadata: Additional metadata
+        :return: Node ID
+        """
+        node_id = f"screen_{screen_id}"
+        node = StateNode(
+            node_id=node_id,
+            node_type=NodeType.SCREEN_STATE,
+            label=f"{screen_name}",
+            device_id=application,  # Reuse device_id field for application
+            state=screen_name,
+            metadata={
+                "screen_name": screen_name,
+                "application": application,
+                **(metadata or {})
+            }
+        )
+        
+        self.nodes[node_id] = node
+        self.graph.add_node(node_id, **node.metadata)
+        return node_id
+    
     def add_transition(
         self,
         from_node_id: str,
@@ -147,16 +223,18 @@ class MultiDeviceStateGraph:
         action: str,
         precondition: Optional[str] = None,
         cost: float = 1.0,
+        probability: Optional[float] = None,
         metadata: Optional[Dict[str, Any]] = None
     ) -> None:
         """
-        Add a transition edge between two nodes.
+        Add a transition edge between two nodes with weighted cost and probability.
         
         :param from_node_id: Source node ID
         :param to_node_id: Target node ID
         :param action: Action that causes the transition
         :param precondition: Optional precondition for the transition
         :param cost: Cost of the transition (for pathfinding)
+        :param probability: Transition probability (auto-calculated from history if None)
         :param metadata: Additional metadata
         """
         if from_node_id not in self.nodes:
@@ -164,24 +242,89 @@ class MultiDeviceStateGraph:
         if to_node_id not in self.nodes:
             raise ValueError(f"Target node {to_node_id} not found")
         
+        # Calculate probability from history if not provided
+        edge_key = (from_node_id, to_node_id)
+        if probability is None:
+            probability = self._calculate_transition_probability(edge_key)
+        
+        # Calculate weight: inverse of (probability * cost)
+        # Higher probability and lower cost = lower weight (preferred path)
+        weight = cost / max(probability, 0.01)  # Avoid division by zero
+        
         edge = StateEdge(
             from_node=from_node_id,
             to_node=to_node_id,
             action=action,
             precondition=precondition,
             cost=cost,
+            probability=probability,
+            weight=weight,
             metadata=metadata or {}
         )
         
-        self.edges[(from_node_id, to_node_id)] = edge
+        self.edges[edge_key] = edge
         self.graph.add_edge(
             from_node_id,
             to_node_id,
             action=action,
             precondition=precondition,
             cost=cost,
+            probability=probability,
+            weight=weight,
             **edge.metadata
         )
+    
+    def _calculate_transition_probability(self, edge_key: Tuple[str, str]) -> float:
+        """
+        Calculate transition probability from execution history.
+        
+        :param edge_key: (from_node, to_node) tuple
+        :return: Probability value between 0.0 and 1.0
+        """
+        if edge_key not in self.transition_history:
+            return 1.0  # Default probability for untested transitions
+        
+        history = self.transition_history[edge_key]
+        if not history:
+            return 1.0
+        
+        # Probability = success rate
+        success_count = sum(1 for success in history if success)
+        return success_count / len(history)
+    
+    def record_transition(
+        self,
+        from_node_id: str,
+        to_node_id: str,
+        success: bool
+    ) -> None:
+        """
+        Record a transition execution result for probability calculation.
+        
+        :param from_node_id: Source node ID
+        :param to_node_id: Target node ID
+        :param success: Whether the transition succeeded
+        """
+        edge_key = (from_node_id, to_node_id)
+        if edge_key not in self.transition_history:
+            self.transition_history[edge_key] = []
+        
+        self.transition_history[edge_key].append(success)
+        
+        # Keep only recent history (last 100 transitions)
+        if len(self.transition_history[edge_key]) > 100:
+            self.transition_history[edge_key] = self.transition_history[edge_key][-100:]
+        
+        # Update edge probability and weight if edge exists
+        if edge_key in self.edges:
+            new_probability = self._calculate_transition_probability(edge_key)
+            self.edges[edge_key].probability = new_probability
+            self.edges[edge_key].weight = self.edges[edge_key].cost / max(new_probability, 0.01)
+            
+            # Update graph edge attributes
+            if self.graph.has_edge(from_node_id, to_node_id):
+                self.graph[from_node_id][to_node_id]['probability'] = new_probability
+                self.graph[from_node_id][to_node_id]['weight'] = self.edges[edge_key].weight
     
     def build_from_devices(
         self,
@@ -245,7 +388,8 @@ class MultiDeviceStateGraph:
         self,
         start_node: str,
         goal_node: str,
-        algorithm: str = "dijkstra"
+        algorithm: str = "dijkstra",
+        use_weight: bool = True
     ) -> Optional[List[str]]:
         """
         Find optimal path between two nodes using pathfinding algorithm.
@@ -253,30 +397,33 @@ class MultiDeviceStateGraph:
         :param start_node: Starting node ID
         :param goal_node: Goal node ID
         :param algorithm: Pathfinding algorithm ("dijkstra", "astar", "bfs")
+        :param use_weight: Whether to use weight (probability-adjusted) instead of cost
         :return: List of node IDs representing the path, or None if no path exists
         """
         if start_node not in self.nodes or goal_node not in self.nodes:
             return None
         
         try:
+            weight_key = "weight" if use_weight else "cost"
+            
             if algorithm == "dijkstra":
                 path = nx.shortest_path(
                     self.graph,
                     start_node,
                     goal_node,
-                    weight="cost"
+                    weight=weight_key
                 )
             elif algorithm == "astar":
                 # A* requires a heuristic function
                 def heuristic(u, v):
-                    return 1.0  # Simple heuristic
+                    return 1.0  # Simple heuristic (will be enhanced in graph_planner)
                 
                 path = nx.astar_path(
                     self.graph,
                     start_node,
                     goal_node,
                     heuristic=heuristic,
-                    weight="cost"
+                    weight=weight_key
                 )
             elif algorithm == "bfs":
                 path = nx.shortest_path(
@@ -290,6 +437,30 @@ class MultiDeviceStateGraph:
             return path
         except nx.NetworkXNoPath:
             return None
+    
+    def find_multi_goal_path(
+        self,
+        start_node: str,
+        goal_nodes: List[str],
+        algorithm: str = "dijkstra",
+        use_weight: bool = True
+    ) -> Optional[Dict[str, List[str]]]:
+        """
+        Find paths to multiple goal nodes (handles multiple objectives).
+        
+        :param start_node: Starting node ID
+        :param goal_nodes: List of goal node IDs
+        :param algorithm: Pathfinding algorithm
+        :param use_weight: Whether to use weight instead of cost
+        :return: Dictionary mapping goal nodes to paths, or None if no paths exist
+        """
+        paths = {}
+        for goal_node in goal_nodes:
+            path = self.find_path(start_node, goal_node, algorithm, use_weight)
+            if path:
+                paths[goal_node] = path
+        
+        return paths if paths else None
     
     def get_ready_tasks(self) -> List[str]:
         """
@@ -336,9 +507,20 @@ class MultiDeviceStateGraph:
                     "action": edge.action,
                     "precondition": edge.precondition,
                     "cost": edge.cost,
+                    "probability": edge.probability,
+                    "weight": edge.weight,
                     "metadata": edge.metadata
                 }
                 for edge in self.edges.values()
-            ]
+            ],
+            "transition_history": {
+                f"{from_node}->{to_node}": {
+                    "total": len(history),
+                    "successes": sum(1 for s in history if s),
+                    "failures": sum(1 for s in history if not s),
+                    "probability": self._calculate_transition_probability((from_node, to_node))
+                }
+                for (from_node, to_node), history in self.transition_history.items()
+            }
         }
 
